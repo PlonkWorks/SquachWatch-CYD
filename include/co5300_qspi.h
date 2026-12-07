@@ -19,17 +19,26 @@
 //    odd one, on both axes, or the write smears. FramePush's spans already
 //    come four rows at a time (frame_push.cpp, `align`); fillRect() rounds.
 //
-// The app sees 360x396, inset from the 410x502 glass, whose corners are
+// The frame on the glass is 360x396, inset from the 410x502 glass, whose corners are
 // rounded with a radius of about 110-123 px (a corner ruler on the board,
 // 2026-12-06: a 45-degree inset of 32 px was clipped, 36 px was not). A
 // frame corner (x, y) in from the glass's corner is visible when
 // (R - x)^2 + (R - y)^2 <= R^2; with R = 123, 24 px in from the sides and
 // 52 px from the top and bottom clears it, giving width to a portrait
-// watch at the cost of height. FramePush wants a width that is a multiple
-// of 4 and a pixel count that is a multiple of 32; 360x396 is both, and
-// even insets keep every window even. The border stays black, which on an
-// AMOLED is unlit. A native watch layout that uses the whole glass is
-// Phase 3 (docs/PORTING-AMOLED-206.md).
+// watch at the cost of height. The border stays black, which on an AMOLED
+// is unlit. A native watch layout that uses the whole glass is Phase 3
+// (docs/PORTING-AMOLED-206.md).
+//
+// The app draws at 2/3 of that, 240x264, and this driver stretches it 1.5x
+// on the way to the glass. The glass packs about 314 pixels an inch, and the
+// app's pixel fonts drawn 1:1 came out half the size they are on the boards
+// they were tuned for; 1.5x lands near the T-Watch S3's 220 ppi. Every
+// logical PAIR of pixels becomes three on the glass, the first once and the
+// second twice, on both axes. So setWindow() and queuePixels() take the
+// app's logical pixels, and the push never knows. FramePush wants a width
+// that is a multiple of 4 and a pixel count that is a multiple of 32
+// (240x264 is both), and its windows start on multiples of 4, which 1.5x
+// turns into multiples of 6: still even, as the panel wants.
 //
 // No backlight: brightness is the panel's own register 0x51, and a black
 // pixel is an unlit one.
@@ -47,8 +56,10 @@ static const int16_t GLASS_COL = 22;  // glass column 0 in controller RAM
 static const int16_t GLASS_ROW = 0;   // glass row 0
 static const int16_t INSET_X = 24;    // from the left; the right gets 26
 static const int16_t INSET_Y = 52;    // from the top; the bottom gets 54
-static const int16_t PANEL_W = 360;   // what the app draws
-static const int16_t PANEL_H = 396;
+static const int16_t PHYS_W  = 360;   // the frame on the glass
+static const int16_t PHYS_H  = 396;
+static const int16_t PANEL_W = 240;   // what the app draws: PHYS_W / 1.5
+static const int16_t PANEL_H = 264;   // PHYS_H / 1.5
 static const int16_t CORNER_R = 123;  // the glass's corner radius, the cautious end of the ruler
 // The app's frame in controller RAM. Not exactly centred: the glass's odd
 // leftovers would make an odd offset, and the panel wants every window to
@@ -58,7 +69,9 @@ static const int16_t ROW_OFF = GLASS_ROW + INSET_Y;
 static_assert(COL_OFF % 2 == 0 && ROW_OFF % 2 == 0, "the CO5300 wants windows on even pixels");
 static_assert(PANEL_W % 4 == 0 && ((long)PANEL_W * PANEL_H) % 32 == 0 && PANEL_H % 4 == 0,
               "FramePush: width a multiple of 4, pixels a multiple of 32, rows in spans of 4");
-static_assert(2 * INSET_X + PANEL_W <= GLASS_W && 2 * INSET_Y + PANEL_H <= GLASS_H,
+static_assert(PHYS_W == PANEL_W * 3 / 2 && PHYS_H == PANEL_H * 3 / 2 && PANEL_W % 2 == 0 && PANEL_H % 2 == 0,
+              "the glass frame is the app's frame at 1.5x");
+static_assert(2 * INSET_X + PHYS_W <= GLASS_W && 2 * INSET_Y + PHYS_H <= GLASS_H,
               "the frame must fit the glass, at least INSET_X/INSET_Y in from every edge");
 static_assert((CORNER_R - INSET_X) * (CORNER_R - INSET_X) + (CORNER_R - INSET_Y) * (CORNER_R - INSET_Y)
                   <= CORNER_R * CORNER_R,
@@ -87,21 +100,23 @@ void reinit();
 // A register write: `reg`, then `len` bytes (0 for none).
 void writeReg(uint8_t reg, const uint8_t* data, size_t len);
 
-// The write window, in the app's PANEL pixels (0..359, 0..395), inclusive
-// corners. The column offset is added here. The caller keeps it even: x0
-// and y0 even, x1 and y1 odd.
+// The write window, in the app's logical PANEL pixels (0..239, 0..263),
+// inclusive corners: stretched 1.5x and offset onto the glass here. The
+// caller starts it on multiples of 4 and ends it just before one, which
+// keeps the stretched window even.
 void setWindow(int16_t x0, int16_t y0, int16_t x1, int16_t y1);
 
-// `count` pixels in wire order (high byte first in memory) from a
-// DMA-capable buffer, into the window. `first` starts the write at the
-// window's origin; false carries on from where the last one stopped. The
-// transfer is queued and this returns at once; the next call, or wait(),
-// blocks until it has gone. At most one is ever in flight.
+// `count` logical pixels in wire order (high byte first in memory), row by
+// row across the window, into it. `first` starts the write at the window's
+// origin; false carries on from where the last one stopped. The pixels are
+// stretched into the driver's own DMA buffers, so the caller's buffer is
+// free again as soon as this returns. The last transfer is queued and this
+// returns at once; the next call, or wait(), blocks until it has gone.
 bool queuePixels(const uint16_t* dma, size_t count, bool first);
 void wait();
 
-// A solid rectangle in PANEL pixels, synchronously: the direct draws.
-// Widened to even edges, so it may paint one pixel more on any side.
+// A solid rectangle in logical PANEL pixels, synchronously: the direct
+// draws. Stretched 1.5x and widened to even edges on the glass.
 void fillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t rgb565);
 
 // Display inversion on or off: the panel's 0x21 / 0x20.

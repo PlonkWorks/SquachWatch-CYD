@@ -22,13 +22,30 @@ static spi_device_handle_t   s_dev = nullptr;
 static bool                  s_ready = false;
 static bool                  s_inFlight = false;
 static spi_transaction_ext_t s_tx;              // the one pixel transfer in flight
-static uint16_t*             s_fill = nullptr;  // a DMA-capable run of one colour, for fillRect
+static uint16_t*             s_fill = nullptr;  // a DMA-capable run of one colour, for fills
 static const size_t          FILL_PX = 2048;
+
+// The stretch's output: two DMA buffers of glass pixels, one filling while
+// the other is on the wire. 24 glass rows of the widest window each.
+static const size_t OUT_PX = (size_t)PHYS_W * 24;
+static_assert(OUT_PX <= MAX_PIXELS, "one transfer per buffer");
+static uint16_t* s_out[2] = { nullptr, nullptr };
+static size_t    s_outN = 0;                    // glass pixels waiting in s_out[s_outK]
+static int       s_outK = 0;
+// The open window, in logical pixels, and where the write has got to.
+static int16_t   s_wx0 = 0, s_ww = 0;           // first column, width
+static int16_t   s_wy = 0;                      // the logical row the next pixels belong to
+static uint16_t  s_row[PANEL_W];                // a row that arrived in pieces
+static int16_t   s_rowN = 0;
+
+// Logical to glass-frame coordinate at 1.5x: pixel v starts at v + v/2.
+static inline int16_t up(int16_t v) { return (int16_t)(v + v / 2); }
 
 // Arduino_GFX's co5300_init_operations, which Waveshare's examples use, as a
 // stream: register, byte count, milliseconds to wait after, the bytes. Far
 // shorter than the ST77922's: the AMOLED's timing and gamma live in the
-// panel's own OTP. No 0x21 (inversion) here; the quadrant test decides.
+// panel's own OTP. No 0x21 (inversion) here: the quadrant test showed the
+// colours right without it.
 static const uint8_t INIT[] = {
     0x11, 0, 120,          // sleep out
     0xFE, 1, 0,  0x00,     // command page 0 (user commands)
@@ -43,41 +60,6 @@ static const uint8_t INIT[] = {
 };
 
 bool ready() { return s_ready; }
-
-// The app draws only the inset frame, so the border around it is never
-// written and would show whatever the panel's memory held at power-on (a
-// green stripe down the right edge, seen 2026-12-06). The whole glass to
-// black, once, before anything draws. Raw controller coordinates: columns
-// GLASS_COL..GLASS_COL+409, rows 0..501, all even-aligned.
-static void clearGlass() {
-    if (!s_fill) return;
-    for (size_t i = 0; i < FILL_PX; i++) s_fill[i] = 0;
-    const int16_t x0 = GLASS_COL, x1 = GLASS_COL + GLASS_W - 1;
-    const int16_t y0 = GLASS_ROW, y1 = GLASS_ROW + GLASS_H - 1;
-    const uint8_t xs[4] = { (uint8_t)(x0 >> 8), (uint8_t)x0, (uint8_t)(x1 >> 8), (uint8_t)x1 };
-    const uint8_t ys[4] = { (uint8_t)(y0 >> 8), (uint8_t)y0, (uint8_t)(y1 >> 8), (uint8_t)y1 };
-    writeReg(0x2A, xs, 4);
-    writeReg(0x2B, ys, 4);
-    size_t left = (size_t)GLASS_W * (size_t)GLASS_H;
-    bool first = true;
-    while (left) {
-        const size_t n = left < FILL_PX ? left : FILL_PX;
-        queuePixels(s_fill, n, first);
-        first = false;
-        left -= n;
-    }
-    wait();
-}
-
-void reinit() {
-    if (!s_ready) return;
-    for (size_t i = 0; i < sizeof INIT;) {
-        const uint8_t reg = INIT[i], n = INIT[i + 1], ms = INIT[i + 2];
-        writeReg(reg, INIT + i + 3, n);
-        if (ms) delay(ms);
-        i += 3 + n;
-    }
-}
 
 // A one-lane command: `reg` in the address, `len` bytes after. Synchronous.
 void writeReg(uint8_t reg, const uint8_t* data, size_t len) {
@@ -100,6 +82,75 @@ void writeReg(uint8_t reg, const uint8_t* data, size_t len) {
         t.base.length    = 8 * len;
     }
     spi_device_polling_transmit(s_dev, &t.base);
+}
+
+void reinit() {
+    if (!s_ready) return;
+    for (size_t i = 0; i < sizeof INIT;) {
+        const uint8_t reg = INIT[i], n = INIT[i + 1], ms = INIT[i + 2];
+        writeReg(reg, INIT + i + 3, n);
+        if (ms) delay(ms);
+        i += 3 + n;
+    }
+}
+
+void wait() {
+    if (!s_inFlight) return;
+    spi_transaction_t* done = nullptr;
+    spi_device_get_trans_result(s_dev, &done, portMAX_DELAY);
+    s_inFlight = false;
+}
+
+// The window in raw controller coordinates, inclusive, and memory write
+// opened with a bare 0x2C: every run of pixels after it goes behind 0x3C,
+// continue, which is what Arduino_GFX does on this panel too.
+static void rawWindow(int16_t x0, int16_t y0, int16_t x1, int16_t y1) {
+    const uint8_t xs[4] = { (uint8_t)(x0 >> 8), (uint8_t)x0, (uint8_t)(x1 >> 8), (uint8_t)x1 };
+    const uint8_t ys[4] = { (uint8_t)(y0 >> 8), (uint8_t)y0, (uint8_t)(y1 >> 8), (uint8_t)y1 };
+    writeReg(0x2A, xs, 4);
+    writeReg(0x2B, ys, 4);
+    writeReg(RAM_WRITE, nullptr, 0);
+}
+
+// `count` glass pixels from a DMA buffer, queued; returns once the one
+// before it has gone.
+static bool rawQueue(const uint16_t* dma, size_t count) {
+    if (!s_ready || !count) return false;
+    if (count > MAX_PIXELS) count = MAX_PIXELS;
+    wait();
+    memset(&s_tx, 0, sizeof s_tx);
+    s_tx.base.flags     = SPI_TRANS_MODE_QIO | SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR;
+    s_tx.base.cmd       = CMD_4W;
+    s_tx.base.addr      = (uint32_t)RAM_CONTINUE << 8;
+    s_tx.command_bits   = 8;
+    s_tx.address_bits   = 24;
+    s_tx.base.tx_buffer = dma;
+    s_tx.base.length    = count * 16;
+    const esp_err_t r = spi_device_queue_trans(s_dev, &s_tx.base, portMAX_DELAY);
+    if (r != ESP_OK) { Serial.printf("[co5300] queue failed: %d\n", (int)r); return false; }
+    s_inFlight = true;
+    return true;
+}
+
+// One colour over a raw window's `count` pixels, synchronously.
+static void rawFill(size_t count, uint16_t wireColour) {
+    if (!s_fill) return;
+    for (size_t i = 0; i < FILL_PX; i++) s_fill[i] = wireColour;
+    while (count) {
+        const size_t n = count < FILL_PX ? count : FILL_PX;
+        rawQueue(s_fill, n);
+        count -= n;
+    }
+    wait();
+}
+
+// The app draws only the inset frame, so the border around it is never
+// written and would show whatever the panel's memory held at power-on (a
+// green stripe down the right edge, seen 2026-12-06). The whole glass to
+// black, once, before anything draws.
+static void clearGlass() {
+    rawWindow(GLASS_COL, GLASS_ROW, GLASS_COL + GLASS_W - 1, GLASS_ROW + GLASS_H - 1);
+    rawFill((size_t)GLASS_W * (size_t)GLASS_H, 0);
 }
 
 bool begin() {
@@ -140,18 +191,24 @@ bool begin() {
     r = spi_bus_add_device(SPI2_HOST, &dev, &s_dev);
     if (r != ESP_OK) { Serial.printf("[co5300] device would not add: %d\n", (int)r); return false; }
     s_fill = (uint16_t*)heap_caps_malloc(FILL_PX * sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    for (int k = 0; k < 2; k++)
+        s_out[k] = (uint16_t*)heap_caps_malloc(OUT_PX * sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (!s_out[0] || !s_out[1]) {
+        Serial.println("[co5300] no room for the stretch buffers: no picture");
+        return false;
+    }
     s_ready = true;
     reinit();
     clearGlass();
-    Serial.printf("[co5300] up: %dx%d at glass +%d,+%d over QSPI at %lu MHz, fill run %s\n",
-                  (int)PANEL_W, (int)PANEL_H, (int)INSET_X, (int)INSET_Y,
+    Serial.printf("[co5300] up: app %dx%d at 1.5x = %dx%d at glass +%d,+%d over QSPI at %lu MHz, fill run %s\n",
+                  (int)PANEL_W, (int)PANEL_H, (int)PHYS_W, (int)PHYS_H, (int)INSET_X, (int)INSET_Y,
                   (unsigned long)(QSPI_HZ / 1000000), s_fill ? "ready" : "NOT allocated");
 #if defined(SQW_QSPI_TEST)
     // Bring-up only (-DSQW_QSPI_TEST=1): four quadrants in the panel's own
     // frame, three seconds, before anything else draws. Top-left red,
     // top-right green, bottom-left blue, bottom-right white. Says whether
     // the direct path puts the right colour in the right place, with no
-    // frame push in the picture. A quarter of the frame each: even edges.
+    // frame push in the picture. A quarter of the frame each.
     const int16_t hw = PANEL_W / 2, hh = PANEL_H / 2;
     fillRect(0,  0,  hw, hh, 0xF800);
     fillRect(hw, 0,  hw, hh, 0x07E0);
@@ -164,69 +221,83 @@ bool begin() {
 }
 
 void setWindow(int16_t x0, int16_t y0, int16_t x1, int16_t y1) {
-    x0 += COL_OFF; x1 += COL_OFF;
-    y0 += ROW_OFF; y1 += ROW_OFF;
-    const uint8_t xs[4] = { (uint8_t)(x0 >> 8), (uint8_t)x0, (uint8_t)(x1 >> 8), (uint8_t)x1 };
-    const uint8_t ys[4] = { (uint8_t)(y0 >> 8), (uint8_t)y0, (uint8_t)(y1 >> 8), (uint8_t)y1 };
-    writeReg(0x2A, xs, 4);
-    writeReg(0x2B, ys, 4);
+    s_wx0 = x0; s_ww = (int16_t)(x1 - x0 + 1);
+    s_wy  = y0; s_rowN = 0;
+    if (s_ww > PANEL_W) s_ww = PANEL_W;
+    // The glass window: logical [x0, x1] covers glass [up(x0), up(x1 + 1)).
+    const int16_t gx0 = up(x0), gx1 = (int16_t)(up((int16_t)(x1 + 1)) - 1);
+    const int16_t gy0 = up(y0), gy1 = (int16_t)(up((int16_t)(y1 + 1)) - 1);
+    if ((gx0 | gy0) & 1 || !(gx1 & gy1 & 1)) {
+        static bool said = false;
+        if (!said) { said = true; Serial.printf("[co5300] odd window %d,%d..%d,%d: it may smear\n", gx0, gy0, gx1, gy1); }
+    }
+    rawWindow((int16_t)(COL_OFF + gx0), (int16_t)(ROW_OFF + gy0), (int16_t)(COL_OFF + gx1), (int16_t)(ROW_OFF + gy1));
 }
 
-void wait() {
-    if (!s_inFlight) return;
-    spi_transaction_t* done = nullptr;
-    spi_device_get_trans_result(s_dev, &done, portMAX_DELAY);
-    s_inFlight = false;
+// The waiting glass pixels onto the wire, and the other buffer to fill.
+static void flushOut() {
+    if (!s_outN) return;
+    rawQueue(s_out[s_outK], s_outN);   // waits for the other buffer to go first
+    s_outK ^= 1;
+    s_outN = 0;
 }
 
-bool queuePixels(const uint16_t* dma, size_t count, bool first) {
-    if (!s_ready || !count) return false;
-    if (count > MAX_PIXELS) count = MAX_PIXELS;
-    // Memory write is opened with a bare 0x2C on one lane, and every run of
-    // pixels after it goes behind 0x3C, continue: what Arduino_GFX does on
-    // this panel too (writeAddrWindow ends with RAMWR; writePixels sends
-    // 0x3C). If the first frame comes out wrong, try the first run behind
-    // 0x2C instead.
-    if (first) writeReg(RAM_WRITE, nullptr, 0);
-    wait();
-    memset(&s_tx, 0, sizeof s_tx);
-    s_tx.base.flags     = SPI_TRANS_MODE_QIO | SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR;
-    s_tx.base.cmd       = CMD_4W;
-    s_tx.base.addr      = (uint32_t)RAM_CONTINUE << 8;
-    s_tx.command_bits   = 8;
-    s_tx.address_bits   = 24;
-    s_tx.base.tx_buffer = dma;
-    s_tx.base.length    = count * 16;
-    const esp_err_t r = spi_device_queue_trans(s_dev, &s_tx.base, portMAX_DELAY);
-    if (r != ESP_OK) { Serial.printf("[co5300] queue failed: %d\n", (int)r); return false; }
-    s_inFlight = true;
+// One logical row of the window, stretched: each odd column twice, and the
+// whole row twice when it is an odd row. Odd by ABSOLUTE position, so the
+// pattern is the same whatever window the row arrives in.
+static void emitRow(const uint16_t* row) {
+    const int16_t gw = (int16_t)(up((int16_t)(s_wx0 + s_ww)) - up(s_wx0));
+    const int copies = (s_wy & 1) ? 2 : 1;
+    s_wy++;
+    if (s_outN + (size_t)gw * copies > OUT_PX) flushOut();
+    uint16_t* d = s_out[s_outK] + s_outN;
+    uint16_t* const start = d;
+    for (int16_t i = 0, x = s_wx0; i < s_ww; i++, x++) {
+        const uint16_t p = row[i];
+        *d++ = p;
+        if (x & 1) *d++ = p;
+    }
+    if (copies == 2) memcpy(d, start, (size_t)gw * sizeof(uint16_t));
+    s_outN += (size_t)gw * copies;
+}
+
+bool queuePixels(const uint16_t* src, size_t count, bool first) {
+    if (!s_ready || !count || s_ww <= 0) return false;
+    if (first) { s_rowN = 0; s_outN = 0; }
+    while (count) {
+        if (s_rowN == 0 && count >= (size_t)s_ww) {
+            emitRow(src);
+            src += s_ww; count -= s_ww;
+        } else {
+            // A row split across calls: gather it first.
+            size_t take = (size_t)(s_ww - s_rowN);
+            if (take > count) take = count;
+            memcpy(s_row + s_rowN, src, take * sizeof(uint16_t));
+            s_rowN += (int16_t)take; src += take; count -= take;
+            if (s_rowN == s_ww) { emitRow(s_row); s_rowN = 0; }
+        }
+    }
+    flushOut();
     return true;
 }
 
 void fillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t rgb565) {
-    if (!s_ready || !s_fill || w <= 0 || h <= 0) return;
-    // Even edges, or the panel smears the write: start rounded down, end
-    // rounded up. PANEL_W and PANEL_H are even, so clipping keeps it so.
-    int32_t x0 = x & ~1, y0 = y & ~1;
-    int32_t x1 = (int32_t)x + w, y1 = (int32_t)y + h;   // exclusive
-    x1 += x1 & 1; y1 += y1 & 1;
+    if (!s_ready || w <= 0 || h <= 0) return;
+    // Clip in logical pixels, stretch, then widen to even edges on the glass:
+    // start rounded down, end rounded up.
+    int32_t x0 = x, y0 = y, x1 = (int32_t)x + w, y1 = (int32_t)y + h;   // exclusive
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > PANEL_W) x1 = PANEL_W;
     if (y1 > PANEL_H) y1 = PANEL_H;
     if (x1 <= x0 || y1 <= y0) return;
-    const uint16_t c = wire(rgb565);
-    for (size_t i = 0; i < FILL_PX; i++) s_fill[i] = c;
-    setWindow((int16_t)x0, (int16_t)y0, (int16_t)(x1 - 1), (int16_t)(y1 - 1));
-    size_t left = (size_t)(x1 - x0) * (size_t)(y1 - y0);
-    bool first = true;
-    while (left) {
-        const size_t n = left < FILL_PX ? left : FILL_PX;
-        queuePixels(s_fill, n, first);
-        first = false;
-        left -= n;
-    }
-    wait();
+    int32_t gx0 = up((int16_t)x0) & ~1, gy0 = up((int16_t)y0) & ~1;
+    int32_t gx1 = up((int16_t)x1), gy1 = up((int16_t)y1);
+    gx1 += gx1 & 1; gy1 += gy1 & 1;
+    if (gx1 > PHYS_W) gx1 = PHYS_W;
+    if (gy1 > PHYS_H) gy1 = PHYS_H;
+    rawWindow((int16_t)(COL_OFF + gx0), (int16_t)(ROW_OFF + gy0), (int16_t)(COL_OFF + gx1 - 1), (int16_t)(ROW_OFF + gy1 - 1));
+    rawFill((size_t)(gx1 - gx0) * (size_t)(gy1 - gy0), wire(rgb565));
 }
 
 void invert(bool on) { writeReg(on ? 0x21 : 0x20, nullptr, 0); }

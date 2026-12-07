@@ -1064,12 +1064,13 @@ static uint16_t CAP_NY_MIN = St77922Touch::NY_MIN, CAP_NY_MAX = St77922Touch::NY
 static uint16_t CAP_NX_MIN = 0, CAP_NX_MAX = 239;
 static uint16_t CAP_NY_MIN = 0, CAP_NY_MAX = 319;
 #elif defined(WS_AMOLED_206)
-// The FT3168 reports glass pixels (0..409, 0..501), and the app's frame
-// sits Co5300::INSET_X/INSET_Y in from the glass's top-left: the same
-// scale, shifted.
+// The FT3168 reports glass pixels (0..409, 0..501). The app's frame covers
+// Co5300::PHYS_W x PHYS_H of the glass, INSET_X/INSET_Y in from its
+// top-left, at 1.5x: initTouchFit() maps this range onto TFT_WIDTH x
+// TFT_HEIGHT, which does the shift and the 1.5x in one.
 // A tap on the black border lands just outside the frame.
-static uint16_t CAP_NX_MIN = Co5300::INSET_X, CAP_NX_MAX = Co5300::INSET_X + TFT_WIDTH - 1;
-static uint16_t CAP_NY_MIN = Co5300::INSET_Y, CAP_NY_MAX = Co5300::INSET_Y + TFT_HEIGHT - 1;
+static uint16_t CAP_NX_MIN = Co5300::INSET_X, CAP_NX_MAX = Co5300::INSET_X + Co5300::PHYS_W - 1;
+static uint16_t CAP_NY_MIN = Co5300::INSET_Y, CAP_NY_MAX = Co5300::INSET_Y + Co5300::PHYS_H - 1;
 #elif defined(MEOWKIT)
 // The FT6336 reports the panel's own 240x320 pixels in its native portrait
 // frame (register X across the short side, Y down the long one), the same

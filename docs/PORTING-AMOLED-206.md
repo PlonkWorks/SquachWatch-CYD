@@ -64,6 +64,14 @@ the board. Where this plan turned out wrong:
   at the glass's top-left. It is inset 24 px at the sides and 52 px at the
   top and bottom, which a `static_assert` in co5300_qspi.h checks against
   the radius.
+- **The app draws at 240 × 264, and the driver stretches it 1.5×** onto that
+  360 × 396 patch of glass. At 314 ppi the app's pixel fonts drawn 1:1 were
+  too small to read. At 1.5× they come out about as big as on the T-Watch
+  S3, and on the board they're sharp (2026-12-06). The stretch lives in
+  `Co5300::setWindow/queuePixels/fillRect`, so FramePush is unchanged. It
+  also puts the app on its normal 240-wide layout instead of the 3.5"
+  "large" one, which partly replaces Phase 3 below: the watch screens need
+  that layout to fit 240 × 264, not 408 × 500.
 - **The SD card is not optional in Phase 1.** Without its own branch,
   sd_log.cpp's CYD path runs `SPI.begin(18, 19, 23, 5)`, which drives the
   motor (18) and one of the panel's data lines (5).

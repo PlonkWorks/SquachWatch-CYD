@@ -9,7 +9,8 @@
 // frame (frame_push.h, SQW_PUSH_QSPI). tft.init() never reaches the library,
 // so none of the pins below are ever touched.
 //
-// 360x396, inset from the glass's 410x502 and its rounded corners: see
+// 240x264: the app's frame, which the driver stretches 1.5x onto a 360x396
+// patch of the 410x502 glass, clear of its rounded corners. See
 // co5300_qspi.h.
 //
 // Pulled in via -include in platformio.ini's [env:ws-amoled-206].
@@ -19,8 +20,8 @@
 
 // A driver has to be named for the library to compile; nothing is sent to it.
 #define ST7789_DRIVER
-#define TFT_WIDTH   360
-#define TFT_HEIGHT  396
+#define TFT_WIDTH   240
+#define TFT_HEIGHT  264
 
 #define TFT_MISO  -1
 #define TFT_MOSI  -1

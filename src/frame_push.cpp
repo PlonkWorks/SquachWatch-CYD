@@ -58,7 +58,7 @@ static const uint32_t PX_PER_BURST = 32;
 // running at thirty frames a second, where today it is two. That is a bad
 // trade to make on five boards for one percent on the sixth.
 #if defined(WS_AMOLED_206)
-static const int32_t MAX_ROWS = 396;   // the AMOLED 2.06 in portrait (co5300_qspi.h)
+static const int32_t MAX_ROWS = 264;   // the AMOLED 2.06 in portrait, before its 1.5x (co5300_qspi.h)
 #else
 static const int32_t MAX_ROWS = 480;   // the 3.5" in portrait, the tallest there is
 #endif
