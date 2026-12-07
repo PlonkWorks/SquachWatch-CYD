@@ -1,4 +1,5 @@
-// TFT_eSPI drawing surface for the Freenove ST77922 and Wio L2 Pro NV3031B.
+// TFT_eSPI drawing surface for the Freenove ST77922, Wio L2 Pro NV3031B and
+// Waveshare AMOLED 2.06 CO5300.
 // FramePush sends the sprite to the panel in portrait chunks. Direct drawing
 // uses the same rotation so screen coordinates agree with the touch driver.
 #pragma once
@@ -6,6 +7,9 @@
 #if defined(WIO_TRACKER_L2_PRO)
 #include "wio_l2.h"
 namespace QspiPanel = WioL2;
+#elif defined(WS_AMOLED_206)
+#include "co5300_qspi.h"
+namespace QspiPanel = Co5300;
 #else
 #include "st77922_qspi.h"
 namespace QspiPanel = St77922;

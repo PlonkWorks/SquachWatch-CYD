@@ -10,8 +10,8 @@
 #include "gnss.h"
 #endif
 #include <SD.h>
-#if defined(FREENOVE_S3) || defined(FREENOVE_S3_35) || defined(WIO_TRACKER_L2_PRO) || defined(MEOWKIT)
-// The Freenove S3's slot (and the MeowKit's and the Wio's) is wired for SDMMC, not SPI: every card call in this
+#if defined(FREENOVE_S3) || defined(FREENOVE_S3_35) || defined(WIO_TRACKER_L2_PRO) || defined(MEOWKIT) || defined(WS_AMOLED_206)
+// The Freenove S3's slot (and the MeowKit's, the Wio's and the AMOLED 2.06's) is wired for SDMMC, not SPI: every card call in this
 // file goes through CARD, which is SD_MMC there and SD everywhere else. Both
 // are an fs::FS, so open/remove/cardSize read the same either way.
 #include <SD_MMC.h>
@@ -98,6 +98,14 @@ bool SdLog::begin() {
     // D0 21 (the maker's pin map). 1-bit only, so no 4-bit try first.
     SD_MMC.setPins(47, 48, 21);
     if (!SD_MMC.begin("/sd", true, false, SDMMC_FREQ_DEFAULT, SD_MAX_FILES)) {
+#elif defined(WS_AMOLED_206)
+    // The AMOLED 2.06's TF slot: SDMMC, 1-bit, CLK 2, CMD 1, D0 3 (Waveshare's
+    // pin_config.h and the V1.0 schematic). D3 is GPIO17, the card's chip
+    // select in SPI mode: held high, so the card comes up in SD mode. NOT the
+    // CYD's SPI branch below: its SCK 18 is this board's motor, and its CS 5
+    // is one of the panel's four data lines.
+    pinMode(17, OUTPUT); digitalWrite(17, HIGH);
+    if (!SD_MMC.setPins(2, 1, 3) || !SD_MMC.begin("/sd", true, false, SDMMC_FREQ_DEFAULT, SD_MAX_FILES)) {
 #elif defined(WIO_TRACKER_L2_PRO)
     if (!SD_MMC.setPins(2, 3, 1) || !SD_MMC.begin("/sd", true, false, SDMMC_FREQ_DEFAULT, SD_MAX_FILES)) {
 #elif defined(FREENOVE_S3) || defined(FREENOVE_S3_35)

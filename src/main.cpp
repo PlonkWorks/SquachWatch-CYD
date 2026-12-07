@@ -106,8 +106,12 @@ static bool s_senseNoBleBoot = false;   // this boot skipped Bluetooth for it
 #else
 #define SQW_FRAME_FORCE_INTERNAL 0
 #endif
-#if defined(FREENOVE_S3_35) || defined(WIO_TRACKER_L2_PRO)
+#if defined(FREENOVE_S3_35) || defined(WIO_TRACKER_L2_PRO) || defined(WS_AMOLED_206)
 #include "qspi_display.h"
+#endif
+#if defined(WS_AMOLED_206)
+#include "co5300_qspi.h"
+#include "ws_amoled_206_board.h"
 #endif
 #if defined(FREENOVE_S3_35)
 #include "st77922_qspi.h"
@@ -598,6 +602,10 @@ static void drawCrashCard(TFT_eSPI& t) {
 #define BL_PIN_AWOK 32
 #if defined(SQW_SMALL)
 #define BL_PIN_S3   38   // the StickS3's and the Cardputer ADV's
+#elif defined(WS_AMOLED_206)
+// No BL_PIN_S3: an AMOLED has no backlight. Brightness is the panel's own
+// register (Co5300::brightness, from applyBrightness()). Left undefined on
+// purpose, so a backlight path this board forgot to skip fails to compile.
 #elif defined(FREENOVE_S3_35)
 #define BL_PIN_S3   41   // the Freenove 3.5"'s, through a BSS138 (HIGH is on)
 #elif defined(MEOWKIT)
@@ -642,6 +650,10 @@ constexpr bool PANEL_NEEDS_INVERSION = true;
 constexpr bool PANEL_NEEDS_INVERSION = true;
 #elif defined(WIO_TRACKER_L2_PRO)
 constexpr bool PANEL_NEEDS_INVERSION = true;
+#elif defined(WS_AMOLED_206)
+// Arduino_GFX's CO5300 init (Waveshare's) sends no 0x21, so off. UNCONFIRMED
+// until the quadrant test is seen; INVERT in Settings flips it if wrong.
+constexpr bool PANEL_NEEDS_INVERSION = false;
 #elif defined(FREENOVE_S3_35)
 // Freenove's init for the 3.5" ST77922 turns inversion on (0x21), which is
 // what QspiTFT::invertDisplay(true) sends. UNCONFIRMED by eye until the
@@ -742,9 +754,10 @@ CrowPanelTFT        tft;
 // Likewise not a TFT_eSPI: a MIPI-DSI panel driven by M5GFX, wearing the
 // library's interface for the same reason -- see tab5_display.h.
 Tab5TFT             tft;
-#elif defined(FREENOVE_S3_35) || defined(WIO_TRACKER_L2_PRO)
-// Likewise not a TFT_eSPI: an ST77922 on a four-lane QSPI bus, wearing the
-// library's interface for the same reason -- see qspi_display.h.
+#elif defined(FREENOVE_S3_35) || defined(WIO_TRACKER_L2_PRO) || defined(WS_AMOLED_206)
+// Likewise not a TFT_eSPI: an ST77922 (a CO5300 on the AMOLED 2.06) on a
+// four-lane QSPI bus, wearing the library's interface for the same reason --
+// see qspi_display.h.
 QspiTFT             tft;
 #else
 TFT_eSPI            tft = TFT_eSPI();
@@ -1050,6 +1063,13 @@ static uint16_t CAP_NY_MIN = St77922Touch::NY_MIN, CAP_NY_MAX = St77922Touch::NY
 // five-target calibration still runs on first boot.
 static uint16_t CAP_NX_MIN = 0, CAP_NX_MAX = 239;
 static uint16_t CAP_NY_MIN = 0, CAP_NY_MAX = 319;
+#elif defined(WS_AMOLED_206)
+// The FT3168 reports glass pixels (0..409, 0..501), and the app's frame
+// sits Co5300::INSET_X/INSET_Y in from the glass's top-left: the same
+// scale, shifted.
+// A tap on the black border lands just outside the frame.
+static uint16_t CAP_NX_MIN = Co5300::INSET_X, CAP_NX_MAX = Co5300::INSET_X + TFT_WIDTH - 1;
+static uint16_t CAP_NY_MIN = Co5300::INSET_Y, CAP_NY_MAX = Co5300::INSET_Y + TFT_HEIGHT - 1;
 #elif defined(MEOWKIT)
 // The FT6336 reports the panel's own 240x320 pixels in its native portrait
 // frame (register X across the short side, Y down the long one), the same
@@ -3198,7 +3218,8 @@ static bool readTouchRaw(int16_t& a, int16_t& b) {
     return true;
 #else
     if (usingCapTouch) return rawReadCap(a, b);
-#if defined(FREENOVE_S3)
+#if defined(FREENOVE_S3) || defined(WS_AMOLED_206)
+    // (The AMOLED 2.06 likewise: the FT3168 or nothing.)
     // The Freenove 2.8" (and the LCDwiki ES3x28P) has only the FT6336: with it
     // silent (FNK0104A, ES3N28P) there is no resistive XPT2046 to fall back on,
     // and its SPI was never started. Nothing touched.
@@ -3215,6 +3236,16 @@ static bool readTouchRaw(int16_t& a, int16_t& b) {
 // HUMAN SENSING's SLEEP: the backlight off while sensing runs on (VITALS by
 // the bed all night); the next tap or key only wakes it.
 static bool s_senseDark = false;
+#if defined(WS_AMOLED_206)
+// No backlight on an AMOLED: brightness is the panel's own register, sent on
+// the QSPI bus the push task uses, so the bus first. (busLock() is a no-op
+// until the push task exists, so this is safe at boot too.)
+static void amoledBrightness(uint8_t duty) {
+    FramePush::busLock();
+    Co5300::brightness(duty);
+    FramePush::busUnlock();
+}
+#endif
 static void applyBrightness();
 static void senseWake()  { if (!s_senseDark) return; s_senseDark = false; applyBrightness(); Serial.println("[sense] screen on"); }
 static void senseSleep() { if (s_senseDark) return; s_senseDark = true; applyBrightness(); Serial.println("[sense] SLEEP: screen off, sensing runs on"); }
@@ -3372,7 +3403,7 @@ static bool s_screenDimmed = false;
 // every byte of touch traffic would read as a press.
 // SQUACHSIM_BOOT is the browser emulator's drawn BOOT button (simBootPress
 // below); no board defines it.
-#if (defined(ESP32) && (!defined(SQW_S3) || defined(FREENOVE_S3_35) || defined(WIO_TRACKER_L2_PRO)) && !defined(CROWPANEL7) && !defined(TAB5) && !defined(WAVESHARE_C5)) || defined(SQUACHSIM_BOOT)
+#if (defined(ESP32) && (!defined(SQW_S3) || defined(FREENOVE_S3_35) || defined(WIO_TRACKER_L2_PRO) || defined(WS_AMOLED_206)) && !defined(CROWPANEL7) && !defined(TAB5) && !defined(WAVESHARE_C5)) || defined(SQUACHSIM_BOOT)
 #define SQW_BOOT_BTN 1
 #else
 #define SQW_BOOT_BTN 0
@@ -3535,6 +3566,12 @@ static void applyBrightness() {
     ledcWrite(TFT_BL, duty);
 #elif defined(WIO_TRACKER_L2_PRO)
     WioL2::backlight(s_crownDark && s_screenDimmed ? 0 : duty);
+#elif defined(WS_AMOLED_206)
+    // The panel's own brightness register, over the QSPI bus the push task
+    // uses: take the bus first. 0 leaves it awake but dark; Phase 2 puts it
+    // to sleep instead (docs/PORTING-AMOLED-206.md).
+    if (s_crownDark && s_screenDimmed) duty = 0;   // the button turns it OFF, whatever DIM LEVEL says
+    amoledBrightness(duty);
 #elif defined(TDECK_PLUS)
     if (s_crownDark && s_screenDimmed) duty = 0;   // POCKET MODE is OFF, whatever DIM LEVEL says
     tdeckBacklight(duty);   // a stepped driver chip, not a PWM pin
@@ -3902,7 +3939,7 @@ static bool    s_confirmArmed = false;
 // The compiled-in ranges are a 2.8" board's. Anywhere else -- the digitisers
 // on the display's own bus -- they put taps nowhere near the finger, so a
 // board with nothing better has no SKIP to offer.
-#if (defined(TOUCH_SHARES_DISPLAY_BUS) || defined(CYD35R) || defined(SQW_S3)) && !defined(MEOWKIT)   // the MeowKit's touch is the panel's pixels
+#if (defined(TOUCH_SHARES_DISPLAY_BUS) || defined(CYD35R) || defined(SQW_S3)) && !defined(MEOWKIT) && !defined(WS_AMOLED_206)   // the MeowKit's and the AMOLED's touch is the panel's pixels
 static const bool DEFAULT_TOUCH_USABLE = false;
 #else
 static const bool DEFAULT_TOUCH_USABLE = true;
@@ -6868,6 +6905,12 @@ void setup() {
 #if defined(TDECK_PLUS)
     tdeckPowerUp();
 #endif
+#if defined(WS_AMOLED_206)
+    // The power chip first: ALDO2 holds the panel's DSI_PWR_EN up, and with
+    // it off the panel takes its init and stays dark (found on the board
+    // 2026-12-06). Before tft.init().
+    WsAmoled::begin();
+#endif
 #if defined(MEOWKIT)
     // The rails, then the expander that holds the panel's reset and chip
     // select: nothing on the SPI bus answers until this has run.
@@ -6916,6 +6959,8 @@ void setup() {
 #endif
 #if defined(WIO_TRACKER_L2_PRO)
     // Panel power and backlight are on I2C. WioL2::begin() sequences both.
+#elif defined(WS_AMOLED_206)
+    // No backlight: an AMOLED. GPIO45 here is the speaker codec's word clock.
 #elif defined(SQW_S3)
     // GPIO27 and GPIO32 are the S3's PSRAM lines: touching either hangs the
     // chip until the watchdog reboots it. Both S3 boards' backlight is GPIO45.
@@ -7075,6 +7120,8 @@ void setup() {
     // No LEDC here either: M5GFX set the backlight's PWM up with the panel.
 #elif defined(WIO_TRACKER_L2_PRO)
     // The LP5814 controls the backlight.
+#elif defined(WS_AMOLED_206)
+    // No LEDC: no backlight (applyBrightness() writes the panel's register).
 #elif defined(TDECK_PLUS)
     // No LEDC: GPIO42 is a pulse-counting 16-step driver, and a PWM on it
     // would walk the brightness round and round. tdeckBacklight() steps it.
@@ -7163,6 +7210,8 @@ void setup() {
         tdeckBacklight(24);
 #elif defined(WAVESHARE_C5)
         WsC5::setBacklight(24);
+#elif defined(WS_AMOLED_206)
+        amoledBrightness(24);
 #else
         ledcWrite(BL_CH_ORIG, 24);
         ledcWrite(BL_CH_CAP,  24);
@@ -7402,6 +7451,16 @@ void setup() {
 #if defined(STICKS3)
     Sound::begin();   // the ES8311 is on that bus too; the amp is the M5PM1's GPIO3
 #endif
+#elif defined(WS_AMOLED_206)
+    // The AMOLED 2.06's FT3168 (FocalTech, the FT6336's family: the same
+    // 0x38 address and 0x02.. point registers), on the shared I2C bus SDA 15
+    // / SCL 14 with the power chip, RTC, IMU and codecs (already started by
+    // WsAmoled::begin()). Reset on GPIO9; the interrupt (GPIO38) is unused:
+    // polled.
+    CapTouch::begin(WsAmoled::PIN_SDA, WsAmoled::PIN_SCL, 9, 0x38, 400000);
+    usingCapTouch = CapTouch::probe();
+    Serial.println(usingCapTouch ? "AMOLED 2.06 -- FT3168 capacitive touch answered."
+                                 : "AMOLED 2.06 -- FT3168 did not answer; no touch.");
 #elif defined(FREENOVE_S3_35)
     // The Freenove S3 3.5"'s touch is in the ST77922 itself, on I2C SDA 38 /
     // SCL 39 at 0x55, reset on GPIO48, interrupt on GPIO47 (unused: polled).
@@ -7501,7 +7560,7 @@ void setup() {
         uint32_t windowStart = millis();
         while (millis() - windowStart < 1200) {
             int16_t a, b;
-#if defined(CROWPANEL7) || defined(CYD32C) || defined(CYD35C) || defined(SQW_SMALL) || defined(FREENOVE_S3_35) || defined(TDECK_PLUS) || defined(WIO_TRACKER_L2_PRO) || defined(TAB5) || defined(WAVESHARE_C5) || defined(WS_C5_35) || defined(FREENOVE_S3)
+#if defined(CROWPANEL7) || defined(CYD32C) || defined(CYD35C) || defined(SQW_SMALL) || defined(FREENOVE_S3_35) || defined(TDECK_PLUS) || defined(WIO_TRACKER_L2_PRO) || defined(TAB5) || defined(WAVESHARE_C5) || defined(WS_C5_35) || defined(FREENOVE_S3) || defined(WS_AMOLED_206)
             // The GT911 (and the ST77922's touch, and the Waveshare C5's
             // FT6336) is neither of the two below; the two-way dispatch polled
             // a capacitive controller that is not on this bus, a hundred bus
@@ -7575,7 +7634,7 @@ void setup() {
         runTouchCalibration();
     }
 #endif
-#if defined(CROWPANEL7) || defined(FREENOVE_S3_35) || defined(TAB5) || defined(MEOWKIT)
+#if defined(CROWPANEL7) || defined(FREENOVE_S3_35) || defined(TAB5) || defined(MEOWKIT) || defined(WS_AMOLED_206)
     // Never on first boot here. The GT911 (and the ST77922's own touch, and
     // the MeowKit's FT6336)
     // reports panel pixels, so the compiled-in fit is already the identity
@@ -7629,6 +7688,8 @@ void setup() {
     tdeckBacklight(24);
 #elif defined(WAVESHARE_C5)
     WsC5::setBacklight(24);
+#elif defined(WS_AMOLED_206)
+    amoledBrightness(24);
 #else
     ledcWrite(BL_CH_ORIG, 24);
     ledcWrite(BL_CH_CAP,  24);
@@ -8896,6 +8957,8 @@ static void chargeBacklight(uint8_t duty) {
     // The pulse-counting driver, not a PWM channel: the ledcWrite()s below
     // reached nothing here, so CHARGE MODE never dimmed or darkened a T-Deck.
     tdeckBacklight(duty);
+#elif defined(WS_AMOLED_206)
+    amoledBrightness(duty);
 #else
     ledcWrite(BL_CH_ORIG, duty);
     ledcWrite(BL_CH_CAP,  duty);
@@ -8955,7 +9018,7 @@ static void chargeDrawVolts(uint32_t now, int w, int h) {
 
 static void chargeDraw(uint32_t now) {
     s_chargeDrawnAt = now;
-#if !defined(FREENOVE_S3_35)
+#if !defined(FREENOVE_S3_35) && !defined(WS_AMOLED_206)
     FramePush::busLock();                     // straight to the panel: not while a push is in flight
 #endif
     const int w = tft.width(), h = tft.height();
@@ -8980,7 +9043,7 @@ static void chargeDraw(uint32_t now) {
     PANEL.setTextSize(2);
     PANEL.drawString("PRESS TO WAKE UP", w / 2, 114);
     PANEL.setTextDatum(TL_DATUM);
-#if !defined(FREENOVE_S3_35)
+#if !defined(FREENOVE_S3_35) && !defined(WS_AMOLED_206)
     FramePush::busUnlock();
 #endif
     panelShow();
@@ -9017,7 +9080,7 @@ static void chargeDraw(uint32_t now) {
 #if CHARGE_VOLTS
     chargeDrawVolts(now, w, h);
 #endif
-#if !defined(FREENOVE_S3_35)
+#if !defined(FREENOVE_S3_35) && !defined(WS_AMOLED_206)
     FramePush::busUnlock();
 #endif
     panelShow();
@@ -9079,11 +9142,11 @@ static void chargeModeTick(uint32_t now) {
     if (litNow && now - s_chargeDrawnAt > 30000) chargeDraw(now);
 #if CHARGE_VOLTS
     else if (litNow && now - s_chargeVoltsAt >= 1000) {
-#if !defined(FREENOVE_S3_35)
+#if !defined(FREENOVE_S3_35) && !defined(WS_AMOLED_206)
         FramePush::busLock();
 #endif
         chargeDrawVolts(now, tft.width(), tft.height());
-#if !defined(FREENOVE_S3_35)
+#if !defined(FREENOVE_S3_35) && !defined(WS_AMOLED_206)
         FramePush::busUnlock();
 #endif
         panelShow();
@@ -13488,6 +13551,8 @@ void loop() {
             info.boardName = "tdeck-plus LAB";
 #elif defined(MEOWKIT)
             info.boardName = "meowkit LAB";
+#elif defined(WS_AMOLED_206)
+            info.boardName = "ws-amoled-206 BETA";
 #elif defined(FREENOVE_S3_35)
             info.boardName = "freenove-s3-35 BETA";
 #elif defined(FREENOVE_S3_40)

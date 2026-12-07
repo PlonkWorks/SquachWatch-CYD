@@ -46,6 +46,36 @@ while you tap PWR to force download mode.
 
 ---
 
+## Bench results, 2026-12-06 (read this first)
+
+Phase 1 steps 1, 2 and 4, plus the SD part of step 6, are done and run on
+the board. Where this plan turned out wrong:
+
+- **ALDO2 must be on.** The panel's DSI_PWR_EN (connector pin 21) is pulled
+  up to ALDO2 through R10. On the test unit ALDO2 was off, left that way by
+  some earlier firmware: the AXP2101 keeps its settings while the battery is
+  connected. The panel took its whole init and stayed black.
+  `WsAmoled::begin()` (src/ws_amoled_206_board.cpp) now switches ALDO2 on
+  before `tft.init()`, and only if its voltage register already reads the
+  schematic's 3.3 V. That is the one exception to "leave the rails alone"
+  below. The boot log dumps every rail (`[pmu]` lines).
+- **The corners are rounded with a radius of about 110–123 px**, measured
+  with a corner ruler on the board. The app's frame is no longer 408 × 500
+  at the glass's top-left. It is inset 24 px at the sides and 52 px at the
+  top and bottom, which a `static_assert` in co5300_qspi.h checks against
+  the radius.
+- **The SD card is not optional in Phase 1.** Without its own branch,
+  sd_log.cpp's CYD path runs `SPI.begin(18, 19, 23, 5)`, which drives the
+  motor (18) and one of the panel's data lines (5).
+- **The border has to be cleared.** Glass the app never draws shows what the
+  panel's memory held at power-on (a green stripe). `Co5300::begin()` clears
+  all 410 × 502 to black first.
+- Colours (no inversion, RGB), orientation (rotation 0), the `0x2C` then
+  `0x3C` framing and 40 MHz all work. Touch passes straight through, offset
+  by the inset. Push about 6 ms, about 57 fps.
+
+---
+
 ## 1. The board, verified
 
 Sources: Waveshare's wiki page, their repo `waveshareteam/ESP32-S3-Touch-AMOLED-2.06`

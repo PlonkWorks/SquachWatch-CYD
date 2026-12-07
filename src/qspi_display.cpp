@@ -1,5 +1,5 @@
 // SquachWatch-CYD — QspiTFT. See qspi_display.h.
-#if defined(FREENOVE_S3_35) || defined(WIO_TRACKER_L2_PRO)
+#if defined(FREENOVE_S3_35) || defined(WIO_TRACKER_L2_PRO) || defined(WS_AMOLED_206)
 #include "qspi_display.h"
 #include "frame_push.h"
 

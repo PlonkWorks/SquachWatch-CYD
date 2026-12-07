@@ -57,7 +57,11 @@ static const uint32_t PX_PER_BURST = 32;
 // every board a stale-row window three times longer: six seconds on a 2.8"
 // running at thirty frames a second, where today it is two. That is a bad
 // trade to make on five boards for one percent on the sixth.
+#if defined(WS_AMOLED_206)
+static const int32_t MAX_ROWS = 396;   // the AMOLED 2.06 in portrait (co5300_qspi.h)
+#else
 static const int32_t MAX_ROWS = 480;   // the 3.5" in portrait, the tallest there is
+#endif
 static uint32_t s_rowHash[MAX_ROWS];
 // -DSQW_C5_FLIP_DIAG=1: the frame before last's hashes too, for the C5's
 // two-buffer push. A row whose hash goes A, B, A is a screen drawing on top
